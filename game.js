@@ -195,9 +195,10 @@ function generateDifferences(width, height) {
     while (differences.length < NUM_DIFFERENCES && attempts < maxAttempts) {
         attempts++;
 
-        // Random position with edge margin
-        const x = EDGE_MARGIN + Math.random() * (width - 2 * EDGE_MARGIN);
-        const y = EDGE_MARGIN + Math.random() * (height - 2 * EDGE_MARGIN);
+        // Random position with edge margin (need extra margin for sampling)
+        const margin = EDGE_MARGIN + 20;
+        const x = margin + Math.random() * (width - 2 * margin);
+        const y = margin + Math.random() * (height - 2 * margin);
 
         // Check minimum distance from existing differences
         let tooClose = false;
@@ -211,111 +212,94 @@ function generateDifferences(width, height) {
 
         if (tooClose) continue;
 
-        // Create difference
-        const type = Math.random();
-        let diff;
+        // Random size for the removed detail
+        const radius = 10 + Math.random() * 12;
+        const diff = { x: Math.round(x), y: Math.round(y), radius, found: false };
 
-        if (type < 0.4) {
-            // Circular patch
-            const radius = 15 + Math.random() * 15;
-            diff = { x, y, radius, type: 'circle', found: false };
-            applyCircularDifference(diff);
-        } else if (type < 0.7) {
-            // Rectangular patch
-            const w = 20 + Math.random() * 20;
-            const h = 20 + Math.random() * 20;
-            diff = { x, y, width: w, height: h, radius: Math.max(w, h) / 2, type: 'rect', found: false };
-            applyRectangularDifference(diff);
-        } else {
-            // Color shift
-            const radius = 18 + Math.random() * 12;
-            diff = { x, y, radius, type: 'color', found: false };
-            applyColorShift(diff);
-        }
-
+        // Apply content-aware removal
+        applyContentAwareRemoval(diff);
         differences.push(diff);
     }
 
     state.differences = differences;
 }
 
-function applyCircularDifference(diff) {
+// Content-aware removal: samples surrounding pixels and paints over the area
+function applyContentAwareRemoval(diff) {
     const { x, y, radius } = diff;
-    const imageData = modifiedCtx.getImageData(
-        Math.floor(x - radius),
-        Math.floor(y - radius),
-        Math.ceil(radius * 2),
-        Math.ceil(radius * 2)
-    );
+    const sampleRadius = radius + 8; // Sample from slightly outside the removal area
+
+    const startX = Math.floor(x - sampleRadius);
+    const startY = Math.floor(y - sampleRadius);
+    const size = Math.ceil(sampleRadius * 2);
+
+    const imageData = modifiedCtx.getImageData(startX, startY, size, size);
     const data = imageData.data;
+    const w = imageData.width;
+    const h = imageData.height;
 
-    const cx = radius;
-    const cy = radius;
+    const cx = sampleRadius;
+    const cy = sampleRadius;
 
-    for (let py = 0; py < imageData.height; py++) {
-        for (let px = 0; px < imageData.width; px++) {
-            const dist = Math.sqrt(Math.pow(px - cx, 2) + Math.pow(py - cy, 2));
-            if (dist <= radius) {
-                const idx = (py * imageData.width + px) * 4;
-                // Shift colors
-                data[idx] = (data[idx] + 80) % 256;     // R
-                data[idx + 1] = (data[idx + 1] + 60) % 256; // G
-                data[idx + 2] = (data[idx + 2] + 100) % 256; // B
-            }
+    // Collect edge samples from a ring around the removal area
+    const edgeSamples = [];
+    for (let angle = 0; angle < Math.PI * 2; angle += Math.PI / 16) {
+        const sampleDist = radius + 4;
+        const sx = Math.round(cx + Math.cos(angle) * sampleDist);
+        const sy = Math.round(cy + Math.sin(angle) * sampleDist);
+
+        if (sx >= 0 && sx < w && sy >= 0 && sy < h) {
+            const idx = (sy * w + sx) * 4;
+            edgeSamples.push({
+                r: data[idx],
+                g: data[idx + 1],
+                b: data[idx + 2],
+                angle: angle
+            });
         }
     }
 
-    modifiedCtx.putImageData(imageData, Math.floor(x - radius), Math.floor(y - radius));
-}
+    if (edgeSamples.length === 0) return;
 
-function applyRectangularDifference(diff) {
-    const { x, y, width, height } = diff;
-    const startX = Math.floor(x - width / 2);
-    const startY = Math.floor(y - height / 2);
+    // Fill the interior by interpolating from edge samples
+    for (let py = 0; py < h; py++) {
+        for (let px = 0; px < w; px++) {
+            const dist = Math.sqrt(Math.pow(px - cx, 2) + Math.pow(py - cy, 2));
 
-    const imageData = modifiedCtx.getImageData(startX, startY, Math.ceil(width), Math.ceil(height));
-    const data = imageData.data;
+            if (dist <= radius) {
+                const idx = (py * w + px) * 4;
+                const angle = Math.atan2(py - cy, px - cx);
 
-    for (let i = 0; i < data.length; i += 4) {
-        // Invert colors
-        data[i] = 255 - data[i];
-        data[i + 1] = 255 - data[i + 1];
-        data[i + 2] = 255 - data[i + 2];
+                // Find nearest edge samples by angle and interpolate
+                let totalWeight = 0;
+                let r = 0, g = 0, b = 0;
+
+                for (const sample of edgeSamples) {
+                    // Weight by angular proximity and add some randomness for texture
+                    let angleDiff = Math.abs(angle - sample.angle);
+                    if (angleDiff > Math.PI) angleDiff = Math.PI * 2 - angleDiff;
+
+                    const weight = Math.max(0, 1 - angleDiff / Math.PI) + 0.1;
+                    totalWeight += weight;
+                    r += sample.r * weight;
+                    g += sample.g * weight;
+                    b += sample.b * weight;
+                }
+
+                // Blend more with original as we get closer to edge (feathering)
+                const feather = Math.max(0, (dist - radius * 0.6) / (radius * 0.4));
+                const origR = data[idx];
+                const origG = data[idx + 1];
+                const origB = data[idx + 2];
+
+                data[idx] = Math.round((r / totalWeight) * (1 - feather) + origR * feather);
+                data[idx + 1] = Math.round((g / totalWeight) * (1 - feather) + origG * feather);
+                data[idx + 2] = Math.round((b / totalWeight) * (1 - feather) + origB * feather);
+            }
+        }
     }
 
     modifiedCtx.putImageData(imageData, startX, startY);
-}
-
-function applyColorShift(diff) {
-    const { x, y, radius } = diff;
-    const imageData = modifiedCtx.getImageData(
-        Math.floor(x - radius),
-        Math.floor(y - radius),
-        Math.ceil(radius * 2),
-        Math.ceil(radius * 2)
-    );
-    const data = imageData.data;
-
-    const cx = radius;
-    const cy = radius;
-
-    for (let py = 0; py < imageData.height; py++) {
-        for (let px = 0; px < imageData.width; px++) {
-            const dist = Math.sqrt(Math.pow(px - cx, 2) + Math.pow(py - cy, 2));
-            if (dist <= radius) {
-                const idx = (py * imageData.width + px) * 4;
-                // Hue shift - swap channels and adjust
-                const r = data[idx];
-                const g = data[idx + 1];
-                const b = data[idx + 2];
-                data[idx] = g;
-                data[idx + 1] = b;
-                data[idx + 2] = r;
-            }
-        }
-    }
-
-    modifiedCtx.putImageData(imageData, Math.floor(x - radius), Math.floor(y - radius));
 }
 
 // Interaction handling
